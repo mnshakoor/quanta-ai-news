@@ -122,7 +122,7 @@ public final class SelfTest {
             + "{\"text\":\"Unsourced claim.\",\"sources\":[\"S9\"]},"
             + "{\"text\":\"The strike killed 44 people.\",\"sources\":[\"S" + fox + "\"]}],"
             + "\"framing\":{\"left\":\"Focused on the search for survivors.\",\"center\":\"Reported the toll of 44 citing Houthi officials.\",\"right\":\"Emphasized 300 Saudi strikes.\"}}";
-        Summarizer sz = new Summarizer("mercury-3", (a, b) -> model, 10, 1);
+        Summarizer sz = new Summarizer("nvidia/test-model", (a, b) -> model, 10, 1);
         Summarizer.Summary sum = sz.generate(story);
         check(sum != null && sum.bullets().size() == 3, "3 grounded bullets kept (got " + (sum == null ? 0 : sum.bullets().size()) + ")");
         check(sum != null && sum.bullets().stream().noneMatch(b -> b.text().contains("11 years")), "number absent from sources rejected");
@@ -143,7 +143,7 @@ public final class SelfTest {
 
         // Cache: second run makes no API calls; changed article set invalidates the key.
         int[] calls = {0};
-        Summarizer counting = new Summarizer("mercury-3", (a, b) -> { calls[0]++; return model; }, 10, 2);
+        Summarizer counting = new Summarizer("nvidia/test-model", (a, b) -> { calls[0]++; return model; }, 10, 2);
         Map<String, Summarizer.Summary> first = counting.summarize(List.of(story), new java.util.HashMap<>());
         Map<String, Summarizer.Summary> cache = new java.util.HashMap<>();
         first.values().forEach(x -> cache.put(x.key(), x));
@@ -153,11 +153,25 @@ public final class SelfTest {
         more.add(new Models.Article(reg.byId("nypost"), "Yemen strike toll 44", "", "https://t.test/nyp/y", null, t));
         check(!Summarizer.cacheKey(StoryBuilder.build(more, null, null)).equals(Summarizer.cacheKey(story)), "new article changes cache key");
 
+        // Fallback model: used when the primary call fails, except when the shared key is rejected.
+        int[] fb = {0};
+        Summarizer.Transport backup = (a, b) -> { fb[0]++; return model; };
+        Summarizer.Summary viaFallback = new Summarizer("primary", (a, b) -> { throw new Summarizer.ApiException(503, "down"); },
+                "fallback", backup, 5, 1).generate(story);
+        check(viaFallback != null && "fallback".equals(viaFallback.model()) && fb[0] == 1, "failed primary call served and labelled by fallback");
+        Summarizer.Summary viaPrimary = new Summarizer("primary", (a, b) -> model, "fallback", backup, 5, 1).generate(story);
+        check(viaPrimary != null && "primary".equals(viaPrimary.model()) && fb[0] == 1, "fallback unused when primary succeeds");
+        boolean keyRejected = false;
+        try {
+            new Summarizer("primary", (a, b) -> { throw new Summarizer.ApiException(401, "bad key"); }, "fallback", backup, 5, 1).generate(story);
+        } catch (Summarizer.ApiException e) { keyRejected = e.status == 401; }
+        check(keyRejected && fb[0] == 1, "rejected key does not trigger fallback");
+
         // Serialization round trip.
         String js = Json.write(Map.of("items", List.of(Summarizer.toJson(sum))));
-        Map<String, Summarizer.Summary> back = Summarizer.fromJsonList(MiniJson.parse(js), "mercury-3");
+        Map<String, Summarizer.Summary> back = Summarizer.fromJsonList(MiniJson.parse(js), java.util.Set.of("nvidia/test-model", "fallback"));
         check(back.size() == 1 && back.values().iterator().next().bullets().size() == 3, "summary cache round trip");
-        check(Summarizer.fromJsonList(MiniJson.parse(js), "other-model").isEmpty(), "cache ignores entries from another model");
+        check(Summarizer.fromJsonList(MiniJson.parse(js), java.util.Set.of("other-model")).isEmpty(), "cache ignores entries from another model");
 
         // HTTP transport against a local mock of the chat completions API (429 then 200).
         com.sun.net.httpserver.HttpServer srv = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
@@ -194,14 +208,17 @@ public final class SelfTest {
         srv.start();
         try {
             String url = "http://127.0.0.1:" + srv.getAddress().getPort() + "/v1/chat/completions";
-            Summarizer live = new Summarizer("mercury-3", new Summarizer.HttpTransport(url, "test-key", "mercury-3"), 5, 1);
+            Summarizer live = new Summarizer("nvidia/test-model", new Summarizer.HttpTransport(url, "test-key", "nvidia/test-model"), 5, 1);
             Summarizer.Summary viaHttp = live.generate(story);
             check(viaHttp != null && viaHttp.bullets().size() == 3, "http transport end to end");
             check(hits[0] == 3, "429 retried, then empty length-limited reply retried (hits " + hits[0] + ")");
             check(Double.valueOf(4000).equals(MiniJson.cast(MiniJson.parse(sent[0])).get("max_tokens")), "token budget doubled after length cut-off");
             check("Bearer test-key".equals(auth[0]), "bearer auth header sent");
             Map<String, Object> req = MiniJson.cast(MiniJson.parse(sent[0]));
-            check("mercury-3".equals(req.get("model")) && Double.valueOf(0.5).equals(req.get("temperature")), "request model and temperature");
+            check("nvidia/test-model".equals(req.get("model")) && Double.valueOf(0.5).equals(req.get("temperature")), "request model and temperature");
+            check(Boolean.FALSE.equals(MiniJson.cast(req.get("chat_template_kwargs")).get("enable_thinking")), "reasoning disabled for NVIDIA models");
+            new Summarizer.HttpTransport(url, "test-key", "other/model").complete("s", "u");
+            check(!MiniJson.cast(MiniJson.parse(sent[0])).containsKey("chat_template_kwargs"), "NVIDIA-only field not sent to other models");
         } finally {
             srv.stop(0);
         }
@@ -253,8 +270,8 @@ public final class SelfTest {
         check(user.contains("side: international") && user.contains("based in: Sub-Saharan Africa") == false && user.contains("based in: South Asia"),
               "prompt labels international sources with their region");
         // Order sources so S1/S2 are the NYT/Vox items for a deterministic check.
-        Summarizer sz = new Summarizer("mercury-3", (a, b) -> reply, 5, 1);
-        Summarizer.Summary sum = sz.validate(st, arts, reply);
+        Summarizer sz = new Summarizer("nvidia/test-model", (a, b) -> reply, 5, 1);
+        Summarizer.Summary sum = sz.validate(st, arts, reply, "nvidia/test-model");
         check(sum != null && "Regional outlets emphasized displacement.".equals(sum.framing().get("international"))
               && !sum.framing().containsKey("right"), "international framing kept, absent side dropped");
     }

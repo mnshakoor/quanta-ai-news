@@ -58,7 +58,8 @@ final class Views {
         m.put("outletRegions", outletRegions);
         m.put("unratedOutlets", registry.all().stream().filter(s -> s.group().equals("unrated")).count());
         m.put("summaryCount", snap.summaries().size());
-        m.put("summaryModel", snap.summaries().values().stream().map(Summarizer.Summary::model).findFirst().orElse(null));
+        m.put("summaryModel", snap.summaries().values().stream().map(Summarizer.Summary::model).distinct().sorted()
+                .collect(java.util.stream.Collectors.joining(", ")));
         String report = System.getenv("REPORT_URL");
         if (report != null && report.startsWith("https://")) m.put("reportUrl", report);
         m.put("method", Map.of("clusterThreshold", Clusterer.THRESHOLD, "minSources", Clusterer.MIN_SOURCES,

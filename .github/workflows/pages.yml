@@ -50,11 +50,12 @@ jobs:
         env:
           REFRESH_MINUTES: "20"
           MIN_FEEDS: "5"
-          # AI summaries (Inception Mercury 3). Disabled automatically when the secret is absent.
-          INCEPTION_API_KEY: ${{ secrets.INCEPTION_API_KEY }}
+          # AI summaries (NVIDIA Nemotron 3.5). Disabled automatically when the secret is absent.
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           # ReliefWeb API v2 app name (pre-approved by ReliefWeb). Without it, ReliefWeb falls back to RSS.
           RELIEFWEB_APPNAME: ${{ secrets.RELIEFWEB_APPNAME }}
-          SUMMARY_MODEL: mercury-3
+          SUMMARY_MODEL: nvidia/nemotron-3.5-lightning-30b-a3b
+          SUMMARY_FALLBACK_MODEL: nvidia/nemotron-3.5-super-vl-120b-a12b
           SUMMARY_MAX_NEW: "30"
           PREVIOUS_SUMMARIES_URL: ${{ steps.pages.outputs.base_url }}/data/summaries.json
           REPORT_URL: ${{ github.server_url }}/${{ github.repository }}/issues/new

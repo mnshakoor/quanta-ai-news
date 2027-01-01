@@ -41,11 +41,13 @@ The registry includes 47 international outlets across eight regions, alongside t
 - The gazetteer is a keyword lexicon, not entity resolution, so a shared place name can mislabel a story.
 - Feed URLs for the international outlets were not verified at commit time. Each run logs failing feeds (`[feeds] N failed: ...`), and the Sources page shows per-outlet health.
 
-## AI summaries (Inception Mercury 3)
+## AI summaries (NVIDIA Nemotron 3.5)
 
 Each story can carry 3 to 5 AI-generated bullets plus a one-line note on how left, center and right outlets framed it. They are generated during the build, never in the visitor's browser, so the API key is never exposed.
 
-**Setup:** add your Inception API key as a repository secret named `INCEPTION_API_KEY` (**Settings > Secrets and variables > Actions > New repository secret**). Without the secret, the build runs normally and simply publishes no summaries.
+**Setup:** add your NVIDIA API key (from [build.nvidia.com](https://build.nvidia.com)) as a repository secret named `NVIDIA_API_KEY` (**Settings > Secrets and variables > Actions > New repository secret**). Without the secret, the build runs normally and simply publishes no summaries.
+
+**Models:** `nemotron-3.5-lightning-30b-a3b` writes the summaries. If a call to it fails (rate limit after retries, timeout, server error or model unavailable), that story is sent once to `nemotron-3.5-super-vl-120b-a12b`. A rejected API key (HTTP 401) skips the fallback, because both models share the key. Each summary shows the model that wrote it. Reasoning is turned off for both.
 
 **Grounding rules,** enforced in `Summarizer.java` and covered by `SelfTest`:
 
@@ -59,14 +61,15 @@ Each story can carry 3 to 5 AI-generated bullets plus a one-line note on how lef
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `INCEPTION_API_KEY` | (unset) | Enables summaries |
-| `SUMMARY_MODEL` | `mercury-3` | Model ID |
-| `SUMMARY_ENDPOINT` | `https://api.inceptionlabs.ai/v1/chat/completions` | Any OpenAI-compatible endpoint |
+| `NVIDIA_API_KEY` | (unset) | Enables summaries |
+| `SUMMARY_MODEL` | `nvidia/nemotron-3.5-lightning-30b-a3b` | Primary model ID |
+| `SUMMARY_FALLBACK_MODEL` | `nvidia/nemotron-3.5-super-vl-120b-a12b` | Used when a primary call fails; `none` disables it |
+| `SUMMARY_ENDPOINT` | `https://integrate.api.nvidia.com/v1/chat/completions` | Any OpenAI-compatible endpoint |
 | `SUMMARY_MAX_NEW` | `30` | New summaries per run |
 | `SUMMARY_THREADS` | `3` | Concurrent API calls |
 | `RELIEFWEB_APPNAME` | (unset) | Pre-approved ReliefWeb API app name |
 
-The same variables work for the local server: `INCEPTION_API_KEY=... ./run.sh`.
+The same variables work for the local server: `NVIDIA_API_KEY=... ./run.sh`.
 
 **Limits:** summaries restate what outlets reported and are not fact-checks. The number check catches invented figures but not wrong framing or numbers written as words.
 
