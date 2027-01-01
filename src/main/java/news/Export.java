@@ -71,7 +71,7 @@ public final class Export {
     private static void seedPreviousSummaries(StoryStore store) {
         Summarizer sz = store.summarizer();
         if (sz == null) {
-            System.out.println("[summary] INCEPTION_API_KEY not set; AI summaries disabled for this run");
+            System.out.println("[summary] NVIDIA_API_KEY not set; AI summaries disabled for this run");
             return;
         }
         String url = env("PREVIOUS_SUMMARIES_URL", "");
@@ -94,7 +94,7 @@ public final class Export {
                 System.out.println("[summary] no previous summaries found; starting with an empty cache");
                 return;
             }
-            Map<String, Summarizer.Summary> prev = Summarizer.fromJsonList(MiniJson.parse(body), sz.model());
+            Map<String, Summarizer.Summary> prev = Summarizer.fromJsonList(MiniJson.parse(body), sz.models());
             store.seedSummaries(prev);
             System.out.println("[summary] seeded " + prev.size() + " cached summaries from previous deployment");
         } catch (Exception e) {

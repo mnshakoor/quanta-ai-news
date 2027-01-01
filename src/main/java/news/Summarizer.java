@@ -16,7 +16,8 @@ import java.util.regex.Pattern;
 
 /**
  * Grounded AI summaries for story clusters, generated with an OpenAI-compatible chat
- * completions API (default: Inception Mercury 3).
+ * completions API (default: NVIDIA Nemotron 3.5 Lightning,
+ * with Nemotron 3.5 Super VL as fallback when a call to the primary model fails).
  *
  * Grounding contract:
  *  1. The model sees only the headlines and feed summaries already in the cluster,
@@ -44,30 +45,44 @@ final class Summarizer {
 
     private final String model;
     private final Transport transport;
+    /** Used for a story when the primary model's API call fails; null when no fallback is configured. */
+    private final String fallbackModel;
+    private final Transport fallbackTransport;
     /** Why summaries or bullets were rejected in the current run, for tuning (logged, never published). */
     private final Map<String, java.util.concurrent.atomic.AtomicInteger> rejections = new ConcurrentHashMap<>();
     private final int maxNew;
     private final int threads;
 
     Summarizer(String model, Transport transport, int maxNew, int threads) {
+        this(model, transport, null, null, maxNew, threads);
+    }
+
+    Summarizer(String model, Transport transport, String fallbackModel, Transport fallbackTransport, int maxNew, int threads) {
         this.model = model;
         this.transport = transport;
+        this.fallbackModel = fallbackModel;
+        this.fallbackTransport = fallbackTransport;
         this.maxNew = maxNew;
         this.threads = Math.max(1, threads);
     }
 
     /** Builds a summarizer from environment variables, or returns null when no API key is set. */
     static Summarizer fromEnv() {
-        String key = System.getenv("INCEPTION_API_KEY");
+        String key = System.getenv("NVIDIA_API_KEY");
         if (key == null || key.isBlank()) return null;
-        String endpoint = env("SUMMARY_ENDPOINT", "https://api.inceptionlabs.ai/v1/chat/completions");
-        String model = env("SUMMARY_MODEL", "mercury-3");
+        String endpoint = env("SUMMARY_ENDPOINT", "https://integrate.api.nvidia.com/v1/chat/completions");
+        String model = env("SUMMARY_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b");
+        String fallback = env("SUMMARY_FALLBACK_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b");
         int maxNew = Integer.parseInt(env("SUMMARY_MAX_NEW", "30"));
         int threads = Integer.parseInt(env("SUMMARY_THREADS", "3"));
-        return new Summarizer(model, new HttpTransport(endpoint, key.trim(), model), maxNew, threads);
+        boolean hasFallback = !fallback.equals("none") && !fallback.equals(model);
+        return new Summarizer(model, new HttpTransport(endpoint, key.trim(), model),
+                hasFallback ? fallback : null, hasFallback ? new HttpTransport(endpoint, key.trim(), fallback) : null,
+                maxNew, threads);
     }
 
-    String model() { return model; }
+    /** Models whose cached summaries remain valid under the current configuration. */
+    Set<String> models() { return fallbackModel == null ? Set.of(model) : Set.of(model, fallbackModel); }
 
     /**
      * Returns summaries for the given stories (highest ranked first), reusing cached entries
@@ -103,11 +118,12 @@ final class Summarizer {
             }));
         }
         for (Future<?> f : futures) {
-            try { f.get(120, TimeUnit.SECONDS); } catch (Exception e) { f.cancel(true); }
+            try { f.get(150, TimeUnit.SECONDS); } catch (Exception e) { f.cancel(true); }
         }
         pool.shutdownNow();
-        System.out.printf("[summary] %d cached, %d generated, %d rejected by validation, %d failed (model %s)%n",
-                out.size() - stats[0], stats[0], stats[1], stats[2], model);
+        long viaFallback = todo.stream().map(s -> out.get(s.id())).filter(x -> x != null && x.model().equals(fallbackModel)).count();
+        System.out.printf("[summary] %d cached, %d generated (%d by fallback), %d rejected by validation, %d failed (model %s, fallback %s)%n",
+                out.size() - stats[0], stats[0], viaFallback, stats[1], stats[2], model, fallbackModel == null ? "none" : fallbackModel);
         if (!rejections.isEmpty()) System.out.println("[summary] rejection reasons: " + new TreeMap<>(rejections));
         rejections.clear();
         return out;
@@ -115,8 +131,19 @@ final class Summarizer {
 
     Summary generate(Models.Story s) throws Exception {
         List<Models.Article> arts = promptArticles(s);
-        String raw = transport.complete(systemPrompt(), userPrompt(s, arts));
-        return validate(s, arts, raw);
+        String system = systemPrompt(), user = userPrompt(s, arts);
+        String raw;
+        try {
+            raw = transport.complete(system, user);
+        } catch (InterruptedException e) {
+            throw e;
+        } catch (Exception e) {
+            // Both models share one key, so a rejected key cannot be rescued by the fallback.
+            if (fallbackTransport == null || (e instanceof ApiException a && a.status == 401)) throw e;
+            System.err.println("[summary] " + s.id() + " using fallback model: " + safeMessage(e));
+            return validate(s, arts, fallbackTransport.complete(system, user), fallbackModel);
+        }
+        return validate(s, arts, raw, model);
     }
 
     // ------------------------------------------------------------------ prompts
@@ -191,7 +218,7 @@ final class Summarizer {
 
     // ------------------------------------------------------------------ validation
 
-    Summary validate(Models.Story s, List<Models.Article> arts, String raw) {
+    Summary validate(Models.Story s, List<Models.Article> arts, String raw, String model) {
         Map<String, Object> obj;
         try { obj = MiniJson.firstObject(raw); } catch (IllegalArgumentException e) { reject("no_json_object"); return null; }
 
@@ -288,14 +315,14 @@ final class Summarizer {
         return m;
     }
 
-    static Map<String, Summary> fromJsonList(Object parsed, String expectModel) {
+    static Map<String, Summary> fromJsonList(Object parsed, Set<String> acceptModels) {
         Map<String, Summary> out = new HashMap<>();
         for (Object o : MiniJson.list(MiniJson.cast(parsed).get("items"))) {
             try {
                 Map<String, Object> m = MiniJson.cast(o);
                 String key = MiniJson.str(m.get("key"));
                 String model = MiniJson.str(m.get("model"));
-                if (key == null || (expectModel != null && !expectModel.equals(model))) continue;
+                if (key == null || model == null || !acceptModels.contains(model)) continue;
                 List<Bullet> bullets = new ArrayList<>();
                 for (Object b : MiniJson.list(m.get("bullets"))) {
                     Map<String, Object> bm = MiniJson.cast(b);
@@ -338,6 +365,16 @@ final class Summarizer {
 
     // ------------------------------------------------------------------ HTTP transport
 
+    /** An HTTP error status returned by the model API. */
+    static final class ApiException extends IllegalStateException {
+        final int status;
+
+        ApiException(int status, String body) {
+            super("HTTP " + status + ": " + body);
+            this.status = status;
+        }
+    }
+
     /** OpenAI-compatible chat completions client. The API key is sent only in the Authorization header. */
     static final class HttpTransport implements Transport {
         private final String endpoint;
@@ -365,8 +402,11 @@ final class Summarizer {
                                              Map.of("role", "user", "content", user)));
                 body.put("temperature", 0.5);
                 body.put("max_tokens", maxTokens);
+                // Nemotron reasons by default. Extractive summaries do not need it, and it can use up the token
+                // budget. The field is NVIDIA-specific, so other providers never receive it.
+                if (model.startsWith("nvidia/")) body.put("chat_template_kwargs", Map.of("enable_thinking", false));
                 HttpRequest req = HttpRequest.newBuilder(URI.create(endpoint))
-                        .timeout(Duration.ofSeconds(90))
+                        .timeout(Duration.ofSeconds(60))
                         .header("Authorization", "Bearer " + apiKey)
                         .header("Content-Type", "application/json")
                         .POST(HttpRequest.BodyPublishers.ofString(Json.write(body), StandardCharsets.UTF_8))
@@ -382,7 +422,7 @@ final class Summarizer {
                 }
                 if (code >= 400) {
                     String b = resp.body() == null ? "" : resp.body().replaceAll("\\s+", " ");
-                    throw new IllegalStateException("HTTP " + code + ": " + (b.length() > 160 ? b.substring(0, 160) : b));
+                    throw new ApiException(code, b.length() > 160 ? b.substring(0, 160) : b);
                 }
                 Map<String, Object> json = MiniJson.cast(MiniJson.parse(resp.body()));
                 Map<String, Object> first = MiniJson.cast(MiniJson.list(json.get("choices")).stream().findFirst().orElse(null));
